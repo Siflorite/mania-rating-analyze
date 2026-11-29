@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
-use mania_converter::malody_func::process_mc_file;
-use mania_converter::osu_func::{
+use mania_converter::malody::McData;
+use mania_converter::osu::{
     OsuDataLegacy, OsuDataV128, OsuHitObjectLegacy, OsuMisc, calculate_from_data,
 };
 use osu_db::{Listing, Mod, ModSet, Mode, ScoreList};
@@ -92,7 +92,7 @@ fn rate_map(path: &Path, hash: &str, scores: Vec<Score>) -> Result<Vec<Play>> {
         data.misc.circle_size == 6 && !data.notes.is_empty(),
         "not a nonempty 6K chart"
     );
-    let info = data.to_beatmap_info(false);
+    let info = data.get_beatmap_info(false);
     let artist = info
         .artist_unicode
         .filter(|s| !s.is_empty())
@@ -253,23 +253,15 @@ fn fallback_mc_to_osu_data(
             .unwrap_or_default()
             .to_owned()
     };
-    let title_unicode = get_str(song, "title");
-    let title = {
+    let title = get_str(song, "title");
+    let title_unicode = {
         let org = get_str(song, "titleorg");
-        if org.is_empty() {
-            title_unicode.clone()
-        } else {
-            org
-        }
+        if org.is_empty() { title.clone() } else { org }
     };
-    let artist_unicode = get_str(song, "artist");
-    let artist = {
+    let artist = get_str(song, "artist");
+    let artist_unicode = {
         let org = get_str(song, "artistorg");
-        if org.is_empty() {
-            artist_unicode.clone()
-        } else {
-            org
-        }
+        if org.is_empty() { artist.clone() } else { org }
     };
     let factor = 512.0 / chart.columns as f64;
     let min_time = chart
@@ -287,6 +279,8 @@ fn fallback_mc_to_osu_data(
             x_pos: ((n.column as f64 + 0.5) * factor).floor() as u32,
             time: (n.start_ms + shift) as u32,
             end_time: n.end_ms.map(|e| (e + shift) as u32),
+            volume: 0,
+            hitsound: None,
         })
         .collect();
     Ok(OsuDataLegacy {
@@ -305,6 +299,7 @@ fn fallback_mc_to_osu_data(
             od,
             background: get_str(meta, "background"),
         },
+        storyboard_samples: Vec::new(),
         timings: Vec::new(),
         notes,
     })
@@ -316,23 +311,15 @@ fn load_malody_osu_data(
     chart: &malody_counter::Chart,
     od: f64,
 ) -> Result<OsuDataLegacy> {
+    let path_str = chart_path.to_str().context("non-UTF-8 map path")?;
     if chart_ext == ".osu" {
-        let mut data =
-            OsuDataV128::from_file(chart_path.to_str().context("non-UTF-8 map path")?)?
-                .to_legacy();
+        let mut data = OsuDataV128::from_file(path_str)?.to_legacy();
         data.misc.od = od;
         return Ok(data);
     }
-    // Primary path for .mc: convert to .osu via mania-converter inside an isolated
-    // temporary directory so the user's game folder is never modified.
+    // Load .mc directly into memory via mania-converter's McData::from_file + to_osu_data.
     let converted = std::panic::catch_unwind(|| -> Result<OsuDataLegacy> {
-        let tmp = tempdir::TempDir::new("malody_mc_convert")?;
-        let tmp_mc = tmp.path().join("chart.mc");
-        fs::copy(chart_path, &tmp_mc)?;
-        let osu_path = process_mc_file(&tmp_mc)?;
-        let mut data =
-            OsuDataV128::from_file(osu_path.to_str().context("non-UTF-8 temp osu path")?)?
-                .to_legacy();
+        let mut data = McData::from_file(path_str)?.to_osu_data()?;
         data.misc.od = od;
         Ok(data)
     });
@@ -340,7 +327,7 @@ fn load_malody_osu_data(
         Ok(Ok(data)) if data.misc.circle_size == 6 && !data.notes.is_empty() => Ok(data),
         Ok(Err(e)) => {
             eprintln!(
-                "mania-converter process_mc_file fallback for {}: {e:#}",
+                "McData::from_file/to_osu_data fallback for {}: {e:#}",
                 chart_path.display()
             );
             fallback_mc_to_osu_data(chart_path, chart, od)
@@ -348,7 +335,7 @@ fn load_malody_osu_data(
         Ok(Ok(_)) => fallback_mc_to_osu_data(chart_path, chart, od),
         Err(_) => {
             eprintln!(
-                "mania-converter process_mc_file panicked for {}; using fallback",
+                "McData::from_file/to_osu_data panicked for {}; using fallback",
                 chart_path.display()
             );
             fallback_mc_to_osu_data(chart_path, chart, od)
@@ -385,7 +372,7 @@ fn rate_malody_chart(
         data.misc.circle_size == 6 && !data.notes.is_empty(),
         "not a nonempty 6K chart"
     );
-    let info = data.to_beatmap_info(false);
+    let info = data.get_beatmap_info(false);
     let chart_artist = info
         .artist_unicode
         .filter(|s| !s.is_empty())
