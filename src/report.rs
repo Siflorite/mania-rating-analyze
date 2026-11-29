@@ -1,4 +1,4 @@
-use crate::Play;
+use crate::{DELTA_BINS, LevelDeltaRow, PLUS_2_5_BIN_START, Play};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
@@ -90,11 +90,41 @@ fn text(w: &mut impl Write, s: &str) -> io::Result<()> {
     }
 }
 
-fn filtered_best(plays: &[Play]) -> Vec<&Play> {
+pub fn filtered_best(plays: &[Play]) -> Vec<&Play> {
     map_bests(plays.iter().filter(|p| {
         let total = u64::from(p.notes) + u64::from(p.lns);
         p.rating_acc >= 96.0 && total > 0 && 4 * u64::from(p.lns) <= total
     }))
+}
+
+pub fn filtered_level_delta_rows(plays: &[Play]) -> Vec<LevelDeltaRow> {
+    let rows = filtered_best(plays);
+    let mut groups = BTreeMap::<i64, Vec<f64>>::new();
+    for p in rows {
+        groups
+            .entry(p.level.floor() as i64)
+            .or_default()
+            .push(p.rating - p.level);
+    }
+    groups
+        .into_iter()
+        .map(|(level_floor, values)| {
+            let mut bins = [0usize; DELTA_BINS];
+            for delta in &values {
+                let index = delta * 2.0;
+                if (0.0..DELTA_BINS as f64).contains(&index) {
+                    bins[index as usize] += 1;
+                }
+            }
+            let plus_2_5_count: usize = bins[PLUS_2_5_BIN_START..].iter().sum();
+            LevelDeltaRow {
+                level_floor,
+                total_count: values.len(),
+                delta_counts: bins,
+                plus_2_5_count,
+            }
+        })
+        .collect()
 }
 
 fn map_bests<'a>(plays: impl IntoIterator<Item = &'a Play>) -> Vec<&'a Play> {
