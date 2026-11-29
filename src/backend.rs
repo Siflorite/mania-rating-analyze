@@ -1,13 +1,19 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
-use chrono::SecondsFormat;
-use mania_converter::osu_func::{OsuDataV128, calculate_from_data};
+use anyhow::{Context, Result, anyhow, ensure};
+use chrono::{DateTime, SecondsFormat, Utc};
+use mania_converter::malody_func::process_mc_file;
+use mania_converter::osu_func::{
+    OsuDataLegacy, OsuDataV128, OsuHitObjectLegacy, OsuMisc, calculate_from_data,
+};
 use osu_db::{Listing, Mod, ModSet, Mode, ScoreList};
 use rayon::prelude::*;
+use walkdir::WalkDir;
 
 use crate::Play;
+use crate::malody_counter::{self, CountedReplay, MOD_DASH, MOD_RUSH, MOD_SLOW, ReplayCounter};
 
 const SCORE_V2: u32 = 1 << 29;
 
@@ -122,7 +128,9 @@ fn rate_map(path: &Path, hash: &str, scores: Vec<Score>) -> Result<Vec<Play>> {
             }
         };
         plays.push(Play {
-            hash: hash.to_owned(),
+            hash: hash.to_ascii_lowercase(),
+            chart_ext: ".osu".to_owned(),
+            source: "osu".to_owned(),
             artist: artist.clone(),
             title: title.clone(),
             creator: info.creator.clone(),
@@ -142,7 +150,7 @@ fn rate_map(path: &Path, hash: &str, scores: Vec<Score>) -> Result<Vec<Play>> {
     Ok(plays)
 }
 
-pub fn extract(osu_dir: &Path, songs_dir: &Path) -> Result<Vec<Play>> {
+pub fn extract_osu(osu_dir: &Path, songs_dir: &Path) -> Result<Vec<Play>> {
     let db = osu_dir.join("osu!.db");
     let listing = Listing::from_file(&db).with_context(|| format!("read {}", db.display()))?;
     let mut maps: BTreeMap<String, (PathBuf, Vec<Score>)> = BTreeMap::new();
@@ -150,7 +158,10 @@ pub fn extract(osu_dir: &Path, songs_dir: &Path) -> Result<Vec<Play>> {
         if map.circle_size == 6.0 && map.mode == Mode::Mania {
             match (map.hash, map.folder_name, map.file_name) {
                 (Some(hash), Some(folder), Some(file)) => {
-                    maps.insert(hash, (songs_dir.join(folder).join(file), Vec::new()));
+                    maps.insert(
+                        hash.to_ascii_lowercase(),
+                        (songs_dir.join(folder).join(file), Vec::new()),
+                    );
                 }
                 fields => eprintln!("Skipping 6K map with incomplete index entry: {fields:?}"),
             }
@@ -169,7 +180,7 @@ pub fn extract(osu_dir: &Path, songs_dir: &Path) -> Result<Vec<Play>> {
         let (Some(hash), Some(player)) = (replay.beatmap_hash, replay.player_name) else {
             continue;
         };
-        let Some((_, plays)) = maps.get_mut(&hash) else {
+        let Some((_, plays)) = maps.get_mut(&hash.to_ascii_lowercase()) else {
             continue;
         };
         let judgments = [
@@ -208,6 +219,316 @@ pub fn extract(osu_dir: &Path, songs_dir: &Path) -> Result<Vec<Play>> {
                 Err(_) => eprintln!(
                     "Skipping map {hash} ({}): converter panicked",
                     path.display()
+                ),
+            }
+            Vec::new()
+        })
+        .collect();
+    Ok(batches.into_iter().flatten().collect())
+}
+
+fn malody_speed_slot(mod_mask: u32) -> usize {
+    match mod_mask & malody_counter::MOD_SPEED_MASK {
+        MOD_SLOW => 1,
+        MOD_DASH => 2,
+        MOD_RUSH => 3,
+        _ => 0,
+    }
+}
+
+fn fallback_mc_to_osu_data(
+    chart_path: &Path,
+    chart: &malody_counter::Chart,
+    od: f64,
+) -> Result<OsuDataLegacy> {
+    let raw = fs::read_to_string(chart_path)
+        .with_context(|| format!("read {}", chart_path.display()))?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let json: serde_json::Value = serde_json::from_str(raw)?;
+    let meta = json.get("meta");
+    let song = meta.and_then(|m| m.get("song"));
+    let get_str = |obj: Option<&serde_json::Value>, key: &str| -> String {
+        obj.and_then(|o| o.get(key))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let title_unicode = get_str(song, "title");
+    let title = {
+        let org = get_str(song, "titleorg");
+        if org.is_empty() {
+            title_unicode.clone()
+        } else {
+            org
+        }
+    };
+    let artist_unicode = get_str(song, "artist");
+    let artist = {
+        let org = get_str(song, "artistorg");
+        if org.is_empty() {
+            artist_unicode.clone()
+        } else {
+            org
+        }
+    };
+    let factor = 512.0 / chart.columns as f64;
+    let min_time = chart
+        .notes
+        .iter()
+        .map(|n| n.start_ms)
+        .min()
+        .unwrap_or(0)
+        .min(0);
+    let shift = -min_time;
+    let notes = chart
+        .notes
+        .iter()
+        .map(|n| OsuHitObjectLegacy {
+            x_pos: ((n.column as f64 + 0.5) * factor).floor() as u32,
+            time: (n.start_ms + shift) as u32,
+            end_time: n.end_ms.map(|e| (e + shift) as u32),
+        })
+        .collect();
+    Ok(OsuDataLegacy {
+        misc: OsuMisc {
+            audio_file_name: String::new(),
+            preview_time: -1,
+            title,
+            title_unicode,
+            artist,
+            artist_unicode,
+            creator: get_str(meta, "creator"),
+            version: get_str(meta, "version"),
+            beatmap_id: 0,
+            beatmap_set_id: -1,
+            circle_size: chart.columns as u32,
+            od,
+            background: get_str(meta, "background"),
+        },
+        timings: Vec::new(),
+        notes,
+    })
+}
+
+fn load_malody_osu_data(
+    chart_path: &Path,
+    chart_ext: &str,
+    chart: &malody_counter::Chart,
+    od: f64,
+) -> Result<OsuDataLegacy> {
+    if chart_ext == ".osu" {
+        let mut data =
+            OsuDataV128::from_file(chart_path.to_str().context("non-UTF-8 map path")?)?
+                .to_legacy();
+        data.misc.od = od;
+        return Ok(data);
+    }
+    // Primary path for .mc: convert to .osu via mania-converter inside an isolated
+    // temporary directory so the user's game folder is never modified.
+    let converted = std::panic::catch_unwind(|| -> Result<OsuDataLegacy> {
+        let tmp = tempdir::TempDir::new("malody_mc_convert")?;
+        let tmp_mc = tmp.path().join("chart.mc");
+        fs::copy(chart_path, &tmp_mc)?;
+        let osu_path = process_mc_file(&tmp_mc)?;
+        let mut data =
+            OsuDataV128::from_file(osu_path.to_str().context("non-UTF-8 temp osu path")?)?
+                .to_legacy();
+        data.misc.od = od;
+        Ok(data)
+    });
+    match converted {
+        Ok(Ok(data)) if data.misc.circle_size == 6 && !data.notes.is_empty() => Ok(data),
+        Ok(Err(e)) => {
+            eprintln!(
+                "mania-converter process_mc_file fallback for {}: {e:#}",
+                chart_path.display()
+            );
+            fallback_mc_to_osu_data(chart_path, chart, od)
+        }
+        Ok(Ok(_)) => fallback_mc_to_osu_data(chart_path, chart, od),
+        Err(_) => {
+            eprintln!(
+                "mania-converter process_mc_file panicked for {}; using fallback",
+                chart_path.display()
+            );
+            fallback_mc_to_osu_data(chart_path, chart, od)
+        }
+    }
+}
+
+fn format_malody_time(replay_path: &Path, timestamp: Option<i64>) -> String {
+    if let Some(ts) = timestamp {
+        if let Some(dt) = DateTime::<Utc>::from_timestamp(ts, 0) {
+            return dt.to_rfc3339_opts(SecondsFormat::Nanos, true);
+        }
+    }
+    if let Ok(meta) = fs::metadata(replay_path) {
+        if let Ok(modified) = meta.modified() {
+            let dt: DateTime<Utc> = modified.into();
+            return dt.to_rfc3339_opts(SecondsFormat::Nanos, true);
+        }
+    }
+    String::new()
+}
+
+fn rate_malody_chart(
+    chart_path: &Path,
+    hash: &str,
+    chart_ext: &str,
+    entries: Vec<(PathBuf, CountedReplay)>,
+) -> Result<Vec<Play>> {
+    let first = entries
+        .first()
+        .ok_or_else(|| anyhow!("no replays for chart"))?;
+    let data = load_malody_osu_data(chart_path, chart_ext, &first.1.chart, first.1.od)?;
+    ensure!(
+        data.misc.circle_size == 6 && !data.notes.is_empty(),
+        "not a nonempty 6K chart"
+    );
+    let info = data.to_beatmap_info(false);
+    let chart_artist = info
+        .artist_unicode
+        .filter(|s| !s.is_empty())
+        .unwrap_or(info.artist);
+    let chart_title = info
+        .title_unicode
+        .filter(|s| !s.is_empty())
+        .unwrap_or(info.title);
+
+    let mut levels = [None; 4];
+    let mut plays = Vec::with_capacity(entries.len());
+    for (replay_path, counted) in entries {
+        let Some((acc, rating_acc)) = accuracies(counted.counts, ModSet(0)) else {
+            continue;
+        };
+        let slot = malody_speed_slot(counted.replay.mod_mask);
+        let level = match levels[slot] {
+            Some(value) => value,
+            None => {
+                let speed = malody_counter::speed_factor(counted.replay.mod_mask);
+                let sr = calculate_from_data(&data, speed)?;
+                ensure!(sr.is_finite(), "non-finite star rating");
+                let value = sr * 200.0 / 81.0 + 7.0 / 6.0;
+                levels[slot] = Some(value);
+                value
+            }
+        };
+        let artist = if chart_artist.is_empty() {
+            counted.replay.artist.clone()
+        } else {
+            chart_artist.clone()
+        };
+        let title = if chart_title.is_empty() {
+            counted.replay.title.clone()
+        } else {
+            chart_title.clone()
+        };
+        let creator = if info.creator.is_empty() {
+            counted.replay.creator.clone()
+        } else {
+            info.creator.clone()
+        };
+        let version = if info.version.is_empty() {
+            counted.replay.version.clone()
+        } else {
+            info.version.clone()
+        };
+        let player = if counted.replay.player.is_empty() {
+            "Malody".to_owned()
+        } else {
+            counted.replay.player.clone()
+        };
+        let time = format_malody_time(&replay_path, counted.replay.timestamp);
+        plays.push(Play {
+            hash: hash.to_owned(),
+            chart_ext: chart_ext.to_owned(),
+            source: "malody".to_owned(),
+            artist,
+            title,
+            creator,
+            version,
+            player,
+            time,
+            mods: counted.replay.mod_mask,
+            notes: info.note_count,
+            lns: info.ln_count,
+            judgments: counted.counts,
+            acc,
+            rating_acc,
+            level,
+            rating: calc_rating(level, rating_acc),
+        });
+    }
+    Ok(plays)
+}
+
+pub fn extract_malody(malody_dir: &Path) -> Result<Vec<Play>> {
+    let replay_dir = malody_dir.join("replay");
+    let chart_dir = malody_dir.join("chart");
+    ensure!(
+        replay_dir.is_dir(),
+        "MalodyV replay 目录不存在：{}",
+        replay_dir.display()
+    );
+    ensure!(
+        chart_dir.is_dir(),
+        "MalodyV chart 目录不存在：{}",
+        chart_dir.display()
+    );
+
+    let mut replay_files: Vec<PathBuf> = WalkDir::new(&replay_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mrv"))
+        })
+        .collect();
+    replay_files.sort();
+
+    let mut counter = ReplayCounter::new(Some(chart_dir), 8.0)?;
+    let mut grouped: BTreeMap<(PathBuf, String, String), Vec<(PathBuf, CountedReplay)>> =
+        BTreeMap::new();
+    for replay_path in replay_files {
+        match counter.count(&replay_path, None, None) {
+            Ok(counted) => {
+                if counted.chart.columns != 6 {
+                    continue;
+                }
+                let key = (
+                    counted.chart_path.clone(),
+                    counted.replay.chart_hash.clone(),
+                    counted.chart_ext.clone(),
+                );
+                grouped.entry(key).or_default().push((replay_path, counted));
+            }
+            Err(e) => {
+                eprintln!(
+                    "Skipping Malody replay {}: {e:#}",
+                    replay_path.display()
+                );
+            }
+        }
+    }
+
+    let groups: Vec<_> = grouped.into_iter().collect();
+    let batches: Vec<_> = groups
+        .into_par_iter()
+        .map(|((chart_path, hash, chart_ext), entries)| {
+            match std::panic::catch_unwind(|| {
+                rate_malody_chart(&chart_path, &hash, &chart_ext, entries)
+            }) {
+                Ok(Ok(plays)) => return plays,
+                Ok(Err(e)) => eprintln!(
+                    "Skipping Malody chart {hash} ({}): {e:#}",
+                    chart_path.display()
+                ),
+                Err(_) => eprintln!(
+                    "Skipping Malody chart {hash} ({}): converter panicked",
+                    chart_path.display()
                 ),
             }
             Vec::new()

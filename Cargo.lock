@@ -706,6 +706,9 @@ dependencies = [
  "mania-converter",
  "osu-db",
  "rayon",
+ "serde_json",
+ "tempdir",
+ "walkdir",
  "winreg",
 ]
 

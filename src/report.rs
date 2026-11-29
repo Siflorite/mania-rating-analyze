@@ -7,11 +7,11 @@ use std::{
     path::Path,
 };
 
-const BEST_HEADER: &str = "hash,artist,title,creator,version,player,time,mods,notes,lns,max,300,200,100,50,miss,acc,rating_acc,level,rating,delta";
+const BEST_HEADER: &str = "hash,artist,title,creator,version,player,time,mods,notes,lns,max,300,200,100,50,miss,acc,rating_acc,level,rating,delta,source,chart_ext";
 
-/// Export unfiltered and filtered map bests, and summarize the latter.
+/// Export unfiltered and filtered map bests, and summarize the latter (or unfiltered when `apply_filter` is false).
 /// Rows for equal best ratings use the last occurrence in the input slice.
-pub fn export(plays: &[Play], out: &Path) -> Result<()> {
+pub fn export(plays: &[Play], out: &Path, apply_filter: bool) -> Result<()> {
     for (i, p) in plays.iter().enumerate() {
         ensure!(
             p.acc.is_finite() && p.rating_acc.is_finite() && p.rating.is_finite(),
@@ -43,19 +43,25 @@ pub fn export(plays: &[Play], out: &Path) -> Result<()> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("create {}", best.display())),
         };
-        let rows = filtered_best(plays);
+        let unfiltered = map_bests(plays);
+        let rows = if apply_filter {
+            filtered_best(plays)
+        } else {
+            unfiltered.clone()
+        };
         write_file(file, &best, |w| write_best(w, &rows))?;
         let file =
             File::create_new(&stats).with_context(|| format!("create {}", stats.display()))?;
-        write_file(file, &stats, |w| write_best(w, &map_bests(plays)))?;
+        write_file(file, &stats, |w| write_best(w, &unfiltered))?;
         let file = File::create_new(&best_stats)
             .with_context(|| format!("create {}", best_stats.display()))?;
         write_file(file, &best_stats, |w| write_best_stats(w, &rows))?;
         println!(
-            "{}\n{}\n{}\n筛选后谱面数：{}",
+            "{}\n{}\n{}\n{}谱面数：{}",
             stats.display(),
             best.display(),
             best_stats.display(),
+            if apply_filter { "筛选后" } else { "未筛选合并" },
             rows.len()
         );
         return Ok(());
@@ -94,12 +100,14 @@ fn filtered_best(plays: &[Play]) -> Vec<&Play> {
 fn map_bests<'a>(plays: impl IntoIterator<Item = &'a Play>) -> Vec<&'a Play> {
     let mut best = BTreeMap::new();
     for p in plays {
-        let current = best.entry(p.hash.as_str()).or_insert(p);
+        let current = best
+            .entry((p.hash.as_str(), p.chart_ext.as_str()))
+            .or_insert(p);
         if p.rating >= current.rating {
             *current = p;
         }
     }
-    // The stable sort preserves hash order when ratings compare equal.
+    // The stable sort preserves (hash, chart_ext) order when ratings compare equal.
     let mut rows: Vec<_> = best.into_values().collect();
     rows.sort_by(|a, b| b.rating.partial_cmp(&a.rating).expect("finite ratings"));
     rows
@@ -120,13 +128,17 @@ fn write_best(w: &mut impl Write, rows: &[&Play]) -> io::Result<()> {
         }
         write!(
             w,
-            ",{:.8},{:.8},{:.8},{:.8},{:.8}\r\n",
+            ",{:.8},{:.8},{:.8},{:.8},{:.8},",
             p.acc,
             p.rating_acc,
             p.level,
             p.rating,
             p.rating - p.level
         )?;
+        text(w, &p.source)?;
+        w.write_all(b",")?;
+        text(w, &p.chart_ext)?;
+        w.write_all(b"\r\n")?;
     }
     Ok(())
 }
@@ -185,6 +197,8 @@ mod tests {
     fn play(hash: &str, player: &str, rating: f64, level: f64) -> Play {
         Play {
             hash: hash.into(),
+            chart_ext: ".osu".into(),
+            source: "osu".into(),
             player: player.into(),
             rating,
             level,
@@ -226,13 +240,33 @@ mod tests {
             rows.lines()
                 .next()
                 .unwrap()
-                .ends_with(",1.00000000,9.00000000,8.00000000")
+                .ends_with(",1.00000000,9.00000000,8.00000000,osu,.osu")
         );
         assert!(
             rows.find("\r\na,,\"曲,\"\"名\"\"\r\n\",,,last,").unwrap()
                 < rows.find("\r\nz,").unwrap()
         );
         assert!(!rows.contains("old") && !rows.contains("worse"));
+    }
+
+    #[test]
+    fn merges_by_hash_and_chart_ext() {
+        let osu_play = play("samehash", "osu_player", 12.0, 10.0);
+        let malody_osu_better = Play {
+            source: "malody".into(),
+            chart_ext: ".osu".into(),
+            ..play("samehash", "malody_player", 13.5, 10.0)
+        };
+        let malody_mc_same_hash = Play {
+            source: "malody".into(),
+            chart_ext: ".mc".into(),
+            ..play("samehash", "malody_mc", 11.0, 10.0)
+        };
+        let plays = [osu_play, malody_osu_better, malody_mc_same_hash];
+        let rows = map_bests(&plays);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].source.as_str(), rows[0].chart_ext.as_str(), rows[0].rating), ("malody", ".osu", 13.5));
+        assert_eq!((rows[1].source.as_str(), rows[1].chart_ext.as_str(), rows[1].rating), ("malody", ".mc", 11.0));
     }
 
     #[test]
