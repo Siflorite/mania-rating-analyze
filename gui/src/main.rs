@@ -16,14 +16,80 @@ use mania_rating_analyze::{
     detect_malody_dir, detect_osu_dir, validate_malody_dir, validate_osu_dir,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lang {
+    Zh,
+    En,
+}
+
+impl Lang {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Zh => Self::En,
+            Self::En => Self::Zh,
+        }
+    }
+
+    fn t<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Self::Zh => zh,
+            Self::En => en,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DirError {
+    InvalidOsu(PathBuf),
+    InvalidMalody(PathBuf),
+}
+
+impl DirError {
+    fn message(&self, lang: Lang) -> String {
+        match self {
+            Self::InvalidOsu(p) => match lang {
+                Lang::Zh => format!("该路径下缺少 osu!.db 或 scores.db 文件：{}", p.display()),
+                Lang::En => format!("Missing osu!.db or scores.db in: {}", p.display()),
+            },
+            Self::InvalidMalody(p) => match lang {
+                Lang::Zh => format!("该路径下缺少 replay 或 chart 文件夹：{}", p.display()),
+                Lang::En => format!("Missing replay or chart folder in: {}", p.display()),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum AppError {
+    NoDirectorySelected,
+    AnalyzeFailed(String),
+}
+
+impl AppError {
+    fn message(&self, lang: Lang) -> String {
+        match self {
+            Self::NoDirectorySelected => lang
+                .t(
+                    "请至少选择一个有效的 osu! 或 Malody V 目录。",
+                    "Please select at least one valid osu! or Malody V directory.",
+                )
+                .to_owned(),
+            Self::AnalyzeFailed(detail) => match lang {
+                Lang::Zh => format!("分析失败：{detail}"),
+                Lang::En => format!("Analysis failed: {detail}"),
+            },
+        }
+    }
+}
+
 struct AnalyzeApp {
+    lang: Lang,
     osu_dir: Option<PathBuf>,
-    osu_error: Option<String>,
+    osu_error: Option<DirError>,
     malody_dir: Option<PathBuf>,
-    malody_error: Option<String>,
+    malody_error: Option<DirError>,
     analyzing: bool,
-    status_message: Option<String>,
-    error_message: Option<String>,
+    error_message: Option<AppError>,
     result: Option<AnalyzeResult>,
 }
 
@@ -32,23 +98,32 @@ impl AnalyzeApp {
         let osu_dir = detect_osu_dir();
         let malody_dir = detect_malody_dir();
         Self {
+            lang: Lang::Zh,
             osu_dir,
             osu_error: None,
             malody_dir,
             malody_error: None,
             analyzing: false,
-            status_message: None,
             error_message: None,
             result: None,
         }
     }
 
+    fn toggle_lang(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.lang = self.lang.toggle();
+        cx.notify();
+    }
+
     fn pick_osu_dir(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.lang.t(
+            "选择 osu! 安装目录（需包含 osu!.db 和 scores.db）",
+            "Select osu! installation directory (requires osu!.db and scores.db)",
+        );
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择 osu! 安装目录（需包含 osu!.db 和 scores.db）".into()),
+            prompt: Some(prompt.into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -57,16 +132,13 @@ impl AnalyzeApp {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let validation = validate_osu_dir(&path);
+            let valid = validate_osu_dir(&path).is_ok();
             let _ = this.update(cx, |this, cx| {
-                match validation {
-                    Ok(()) => {
-                        this.osu_dir = Some(path);
-                        this.osu_error = None;
-                    }
-                    Err(e) => {
-                        this.osu_error = Some(format!("{e:#}"));
-                    }
+                if valid {
+                    this.osu_dir = Some(path);
+                    this.osu_error = None;
+                } else {
+                    this.osu_error = Some(DirError::InvalidOsu(path));
                 }
                 cx.notify();
             });
@@ -75,11 +147,15 @@ impl AnalyzeApp {
     }
 
     fn pick_malody_dir(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.lang.t(
+            "选择 Malody V 安装目录（需包含 replay 和 chart 文件夹）",
+            "Select Malody V installation directory (requires replay and chart folders)",
+        );
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择 Malody V 安装目录（需包含 replay 和 chart 文件夹）".into()),
+            prompt: Some(prompt.into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -88,16 +164,13 @@ impl AnalyzeApp {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let validation = validate_malody_dir(&path);
+            let valid = validate_malody_dir(&path).is_ok();
             let _ = this.update(cx, |this, cx| {
-                match validation {
-                    Ok(()) => {
-                        this.malody_dir = Some(path);
-                        this.malody_error = None;
-                    }
-                    Err(e) => {
-                        this.malody_error = Some(format!("{e:#}"));
-                    }
+                if valid {
+                    this.malody_dir = Some(path);
+                    this.malody_error = None;
+                } else {
+                    this.malody_error = Some(DirError::InvalidMalody(path));
                 }
                 cx.notify();
             });
@@ -112,14 +185,13 @@ impl AnalyzeApp {
         let osu = self.osu_dir.clone();
         let malody = self.malody_dir.clone();
         if osu.is_none() && malody.is_none() {
-            self.error_message = Some("请至少选择一个有效的 osu! 或 Malody V 目录。".into());
+            self.error_message = Some(AppError::NoDirectorySelected);
             cx.notify();
             return;
         }
 
         self.analyzing = true;
         self.error_message = None;
-        self.status_message = Some("正在读取谱面与成绩并计算 6K 定数，请稍候...".into());
         cx.notify();
 
         let task = cx
@@ -132,15 +204,10 @@ impl AnalyzeApp {
                 this.analyzing = false;
                 match outcome {
                     Ok(res) => {
-                        this.status_message = Some(format!(
-                            "统计完成：osu! {} 条、Malody V {} 条，按筛选规则合并后共 {} 张 6K 谱面。",
-                            res.osu_play_count, res.malody_play_count, res.merged_filtered_maps
-                        ));
                         this.result = Some(res);
                     }
                     Err(e) => {
-                        this.status_message = None;
-                        this.error_message = Some(format!("分析失败：{e:#}"));
+                        this.error_message = Some(AppError::AnalyzeFailed(format!("{e:#}")));
                     }
                 }
                 cx.notify();
@@ -149,17 +216,42 @@ impl AnalyzeApp {
         .detach();
     }
 
+    fn status_text(&self) -> Option<String> {
+        if self.analyzing {
+            return Some(
+                self.lang
+                    .t(
+                        "正在读取谱面与成绩并计算 6K 定数，请稍候...",
+                        "Loading charts & scores and computing 6K ratings...",
+                    )
+                    .to_owned(),
+            );
+        }
+        let res = self.result.as_ref()?;
+        Some(match self.lang {
+            Lang::Zh => format!(
+                "统计完成：osu! {} 条、Malody V {} 条，按筛选规则合并后共 {} 张 6K 谱面。",
+                res.osu_play_count, res.malody_play_count, res.merged_filtered_maps
+            ),
+            Lang::En => format!(
+                "Done: {} osu! plays, {} Malody V plays, {} filtered merged 6K charts.",
+                res.osu_play_count, res.malody_play_count, res.merged_filtered_maps
+            ),
+        })
+    }
+
     fn render_dir_row(
         &self,
         title: &'static str,
         path: Option<&PathBuf>,
-        error: Option<&str>,
+        error: Option<&DirError>,
         pick_id: &'static str,
         clear_id: &'static str,
         on_pick: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         on_clear: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.lang;
         let theme = cx.theme();
         let border = theme.tokens.border;
         let muted_bg = theme.tokens.muted;
@@ -167,9 +259,13 @@ impl AnalyzeApp {
         let muted_fg = theme.tokens.muted_foreground;
         let destructive = theme.danger;
 
-        let path_text = path
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "未检测到（可点击“选择目录”手动指定）".to_owned());
+        let path_text = path.map(|p| p.display().to_string()).unwrap_or_else(|| {
+            lang.t(
+                "未检测到（可点击“选择目录”手动指定）",
+                "Not detected (click \"Browse\" to select)",
+            )
+            .to_owned()
+        });
         let has_path = path.is_some();
 
         div()
@@ -184,7 +280,9 @@ impl AnalyzeApp {
                     .gap_2()
                     .child(
                         div()
-                            .w(px(110.))
+                            .w(px(156.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_sm()
                             .font_semibold()
                             .text_color(fg)
@@ -210,7 +308,7 @@ impl AnalyzeApp {
                         Button::new(pick_id)
                             .outline()
                             .small()
-                            .label("选择目录")
+                            .label(lang.t("选择目录", "Browse"))
                             .disabled(self.analyzing)
                             .on_click(cx.listener(on_pick)),
                     )
@@ -219,16 +317,16 @@ impl AnalyzeApp {
                             Button::new(clear_id)
                                 .ghost()
                                 .small()
-                                .label("清除")
+                                .label(lang.t("清除", "Clear"))
                                 .disabled(self.analyzing)
                                 .on_click(cx.listener(on_clear)),
                         )
                     }),
             )
-            .when_some(error.map(str::to_owned), |this, err| {
+            .when_some(error.map(|e| e.message(lang)), |this, err| {
                 this.child(
                     div()
-                        .pl(px(118.))
+                        .pl(px(164.))
                         .text_xs()
                         .text_color(destructive)
                         .child(err),
@@ -237,12 +335,14 @@ impl AnalyzeApp {
     }
 
     fn render_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
         let tokens = &cx.theme().tokens;
         let border = tokens.border;
         let fg = tokens.foreground;
         let muted_fg = tokens.muted_foreground;
         let primary = tokens.primary;
         let secondary_bg = tokens.secondary;
+        let table_head_bg = tokens.table_head;
 
         let Some(result) = &self.result else {
             return div()
@@ -250,12 +350,17 @@ impl AnalyzeApp {
                 .flex()
                 .items_center()
                 .justify_center()
+                .px_4()
                 .rounded_lg()
                 .border_1()
                 .border_color(border)
                 .text_sm()
+                .text_center()
                 .text_color(muted_fg)
-                .child("点击 Analyze 按钮开始按筛选规则（osu!：rating_acc ≥ 96% 且 LN ≤ 25%；Malody V：无 LN 化且 rating_acc ≥ 96%）统计 6K 成绩")
+                .child(lang.t(
+                    "点击 Analyze 按钮开始按筛选规则（osu!：rating_acc ≥ 96% 且 LN ≤ 25%；Malody V：无 LN 化且 rating_acc ≥ 96%）统计 6K 成绩",
+                    "Click Analyze to compute filtered 6K stats (osu!: rating_acc ≥ 96% & LN ≤ 25%; Malody V: no-LN & rating_acc ≥ 96%)",
+                ))
                 .into_any_element();
         };
 
@@ -270,7 +375,10 @@ impl AnalyzeApp {
                 .border_color(border)
                 .text_sm()
                 .text_color(muted_fg)
-                .child("没有符合筛选条件的 6K 成绩记录")
+                .child(lang.t(
+                    "没有符合筛选条件的 6K 成绩记录",
+                    "No 6K scores matched the filter criteria",
+                ))
                 .into_any_element();
         }
 
@@ -333,7 +441,10 @@ impl AnalyzeApp {
             body = body.child(tr);
         }
 
+        // Freeze the header row at the top while scrolling only the table body (Excel-style).
         div()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .rounded_lg()
@@ -341,13 +452,31 @@ impl AnalyzeApp {
             .border_color(border)
             .overflow_hidden()
             .child(
-                div().size_full().overflow_y_scrollbar().child(
-                    Table::new()
-                        .small()
-                        .accessibility_label("6K Level floor delta distribution")
-                        .child(TableHeader::new().child(header_row))
-                        .child(body),
-                ),
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(table_head_bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        Table::new()
+                            .small()
+                            .accessibility_label("6K Level floor delta distribution header")
+                            .child(TableHeader::new().child(header_row)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        Table::new()
+                            .small()
+                            .accessibility_label("6K Level floor delta distribution rows")
+                            .child(body),
+                    ),
             )
             .into_any_element()
     }
@@ -355,6 +484,7 @@ impl AnalyzeApp {
 
 impl Render for AnalyzeApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
         let theme = cx.theme();
         let bg = theme.tokens.background;
         let border = theme.tokens.border;
@@ -380,7 +510,7 @@ impl Render for AnalyzeApp {
             .text_color(fg)
             .p_5()
             .gap_4()
-            // Header
+            // Header with top-right language toggle
             .child(
                 div()
                     .flex()
@@ -388,15 +518,40 @@ impl Render for AnalyzeApp {
                     .gap_1()
                     .child(
                         div()
-                            .text_lg()
-                            .font_bold()
-                            .child("6K Mania Rating Analyze"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_lg()
+                                    .font_bold()
+                                    .child(lang.t("6K Mania Rating 分析", "6K Mania Rating Analyze")),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Button::new("lang-toggle-btn")
+                                        .outline()
+                                        .min_w(px(88.))
+                                        .label(lang.t("English", "中文"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_lang(window, cx);
+                                        })),
+                                ),
+                            ),
                     )
                     .child(
                         div()
+                            .w_full()
                             .text_xs()
                             .text_color(muted_fg)
-                            .child("合并 osu! stable 与 Malody V 的 6K 成绩（按 hash + 谱面后缀取最佳；osu! 筛选 rating_acc ≥ 96% 且 LN ≤ 25%，Malody V 无 LN 化后筛选 rating_acc ≥ 96%）"),
+                            .child(lang.t(
+                                "合并 osu! stable 与 Malody V 的 6K 成绩（按 hash + 谱面后缀取最佳；osu! 筛选 rating_acc ≥ 96% 且 LN ≤ 25%，Malody V 无 LN 化后筛选 rating_acc ≥ 96%）",
+                                "Merges 6K scores from osu! stable and Malody V by (hash, chart ext); osu! filters rating_acc ≥ 96% & LN ≤ 25%, Malody V evaluates without LNs and filters rating_acc ≥ 96%",
+                            )),
                     ),
             )
             // Directory configuration card
@@ -410,9 +565,9 @@ impl Render for AnalyzeApp {
                     .border_1()
                     .border_color(border)
                     .child(self.render_dir_row(
-                        "osu! 目录",
+                        lang.t("osu! 目录", "osu! Directory"),
                         self.osu_dir.as_ref(),
-                        self.osu_error.as_deref(),
+                        self.osu_error.as_ref(),
                         "pick-osu-dir",
                         "clear-osu-dir",
                         |this, _, window, cx| this.pick_osu_dir(window, cx),
@@ -424,9 +579,9 @@ impl Render for AnalyzeApp {
                         cx,
                     ))
                     .child(self.render_dir_row(
-                        "Malody V 目录",
+                        lang.t("Malody V 目录", "Malody V Directory"),
                         self.malody_dir.as_ref(),
-                        self.malody_error.as_deref(),
+                        self.malody_error.as_ref(),
                         "pick-malody-dir",
                         "clear-malody-dir",
                         |this, _, window, cx| this.pick_malody_dir(window, cx),
@@ -448,25 +603,48 @@ impl Render for AnalyzeApp {
                     .child(
                         Button::new("analyze-btn")
                             .primary()
-                            .label(if self.analyzing { "Analyzing..." } else { "Analyze" })
+                            .label(if self.analyzing {
+                                lang.t("分析中...", "Analyzing...")
+                            } else {
+                                "Analyze"
+                            })
                             .loading(self.analyzing)
                             .disabled(!can_analyze)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.run_analyze(window, cx);
                             })),
                     )
-                    .when_some(self.error_message.clone(), |this, err| {
-                        this.child(div().text_sm().text_color(destructive).child(err))
-                    })
+                    .when_some(
+                        self.error_message.as_ref().map(|e| e.message(lang)),
+                        |this, err| {
+                            this.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(destructive)
+                                    .child(err),
+                            )
+                        },
+                    )
                     .when_some(
                         self.error_message
                             .is_none()
-                            .then(|| self.status_message.clone())
+                            .then(|| self.status_text())
                             .flatten(),
-                        |this, msg| this.child(div().text_sm().text_color(muted_fg).child(msg)),
+                        |this, msg| {
+                            this.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(muted_fg)
+                                    .child(msg),
+                            )
+                        },
                     ),
             )
-            // Delta distribution table
+            // Delta distribution table (with frozen header row)
             .child(self.render_table(cx))
             // Bottom summary label
             .child(
@@ -482,10 +660,16 @@ impl Render for AnalyzeApp {
                     .border_color(border)
                     .bg(secondary_bg)
                     .child(
-                        Label::new(format!(
-                            "+2.5 数量 ≥ {} 的最高等级：{}",
-                            PLUS_2_5_THRESHOLD, highest_level
-                        ))
+                        Label::new(match lang {
+                            Lang::Zh => format!(
+                                "+2.5 数量 ≥ {} 的最高等级：{}",
+                                PLUS_2_5_THRESHOLD, highest_level
+                            ),
+                            Lang::En => format!(
+                                "Highest level with +2.5 count ≥ {}: {}",
+                                PLUS_2_5_THRESHOLD, highest_level
+                            ),
+                        })
                         .text_base()
                         .font_bold()
                         .text_color(if highest_level > 0 { primary } else { fg }),
