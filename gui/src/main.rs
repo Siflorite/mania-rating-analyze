@@ -12,8 +12,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mania_rating_analyze::{
-    AnalyzeResult, DELTA_BIN_LABELS, PLUS_2_5_BIN_START, PLUS_2_5_THRESHOLD, analyze_directories,
-    detect_malody_dir, detect_osu_dir, validate_malody_dir, validate_osu_dir,
+    AnalyzeResult, DELTA_BIN_LABELS, DataSource, PLUS_2_5_BIN_START, PLUS_2_5_THRESHOLD,
+    analyze_sources, detect_malody_dir, detect_osu_dir, export_malody_snapshot,
+    export_osu_snapshot, load_snapshot, validate_malody_dir, validate_osu_dir,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,22 +39,56 @@ impl Lang {
     }
 }
 
-#[derive(Clone, Debug)]
-enum DirError {
-    InvalidOsu(PathBuf),
-    InvalidMalody(PathBuf),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceKind {
+    Osu,
+    Malody,
 }
 
-impl DirError {
+impl SourceKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Osu => "osu",
+            Self::Malody => "malody",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Osu => "osu!",
+            Self::Malody => "Malody V",
+        }
+    }
+
+    fn default_json_name(self) -> &'static str {
+        match self {
+            Self::Osu => "osu_6k_scores.json",
+            Self::Malody => "malody_6k_scores.json",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SourceError {
+    InvalidOsuDir(PathBuf),
+    InvalidMalodyDir(PathBuf),
+    InvalidJson(String),
+}
+
+impl SourceError {
     fn message(&self, lang: Lang) -> String {
         match self {
-            Self::InvalidOsu(p) => match lang {
+            Self::InvalidOsuDir(p) => match lang {
                 Lang::Zh => format!("该路径下缺少 osu!.db 或 scores.db 文件：{}", p.display()),
                 Lang::En => format!("Missing osu!.db or scores.db in: {}", p.display()),
             },
-            Self::InvalidMalody(p) => match lang {
+            Self::InvalidMalodyDir(p) => match lang {
                 Lang::Zh => format!("该路径下缺少 replay 或 chart 文件夹：{}", p.display()),
                 Lang::En => format!("Missing replay or chart folder in: {}", p.display()),
+            },
+            Self::InvalidJson(detail) => match lang {
+                Lang::Zh => format!("JSON 快照无效：{detail}"),
+                Lang::En => format!("Invalid JSON snapshot: {detail}"),
             },
         }
     }
@@ -61,22 +96,62 @@ impl DirError {
 
 #[derive(Clone, Debug)]
 enum AppError {
-    NoDirectorySelected,
+    NoSourceSelected,
     AnalyzeFailed(String),
+    ExportFailed(SourceKind, String),
 }
 
 impl AppError {
     fn message(&self, lang: Lang) -> String {
         match self {
-            Self::NoDirectorySelected => lang
+            Self::NoSourceSelected => lang
                 .t(
-                    "请至少选择一个有效的 osu! 或 Malody V 目录。",
-                    "Please select at least one valid osu! or Malody V directory.",
+                    "请至少选择一个有效的 osu! 或 Malody V 数据源（目录或 JSON）。",
+                    "Please select at least one valid osu! or Malody V source (folder or JSON).",
                 )
                 .to_owned(),
             Self::AnalyzeFailed(detail) => match lang {
                 Lang::Zh => format!("分析失败：{detail}"),
                 Lang::En => format!("Analysis failed: {detail}"),
+            },
+            Self::ExportFailed(kind, detail) => match lang {
+                Lang::Zh => format!("导出 {} JSON 失败：{detail}", kind.label()),
+                Lang::En => format!("Failed to export {} JSON: {detail}", kind.label()),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ExportBanner {
+    Exporting(SourceKind),
+    Exported {
+        kind: SourceKind,
+        count: usize,
+        path: PathBuf,
+    },
+}
+
+impl ExportBanner {
+    fn message(&self, lang: Lang) -> String {
+        match self {
+            Self::Exporting(kind) => match lang {
+                Lang::Zh => format!("正在提取并导出 {} 6K 成绩 JSON，请稍候...", kind.label()),
+                Lang::En => format!("Extracting & exporting {} 6K JSON snapshot...", kind.label()),
+            },
+            Self::Exported { kind, count, path } => match lang {
+                Lang::Zh => format!(
+                    "已导出 {} JSON（{} 条记录）：{}",
+                    kind.label(),
+                    count,
+                    path.display()
+                ),
+                Lang::En => format!(
+                    "Exported {} JSON ({} plays): {}",
+                    kind.label(),
+                    count,
+                    path.display()
+                ),
             },
         }
     }
@@ -84,29 +159,37 @@ impl AppError {
 
 struct AnalyzeApp {
     lang: Lang,
-    osu_dir: Option<PathBuf>,
-    osu_error: Option<DirError>,
-    malody_dir: Option<PathBuf>,
-    malody_error: Option<DirError>,
+    osu_source: Option<DataSource>,
+    osu_error: Option<SourceError>,
+    malody_source: Option<DataSource>,
+    malody_error: Option<SourceError>,
     analyzing: bool,
+    exporting: Option<SourceKind>,
+    export_banner: Option<ExportBanner>,
     error_message: Option<AppError>,
     result: Option<AnalyzeResult>,
 }
 
 impl AnalyzeApp {
     fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
-        let osu_dir = detect_osu_dir();
-        let malody_dir = detect_malody_dir();
+        let osu_source = detect_osu_dir().map(DataSource::Directory);
+        let malody_source = detect_malody_dir().map(DataSource::Directory);
         Self {
             lang: Lang::Zh,
-            osu_dir,
+            osu_source,
             osu_error: None,
-            malody_dir,
+            malody_source,
             malody_error: None,
             analyzing: false,
+            exporting: None,
+            export_banner: None,
             error_message: None,
             result: None,
         }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.analyzing || self.exporting.is_some()
     }
 
     fn toggle_lang(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -114,11 +197,17 @@ impl AnalyzeApp {
         cx.notify();
     }
 
-    fn pick_osu_dir(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.lang.t(
-            "选择 osu! 安装目录（需包含 osu!.db 和 scores.db）",
-            "Select osu! installation directory (requires osu!.db and scores.db)",
-        );
+    fn pick_dir(&mut self, kind: SourceKind, _window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = match kind {
+            SourceKind::Osu => self.lang.t(
+                "选择 osu! 安装目录（需包含 osu!.db 和 scores.db）",
+                "Select osu! installation directory (requires osu!.db and scores.db)",
+            ),
+            SourceKind::Malody => self.lang.t(
+                "选择 Malody V 安装目录（需包含 replay 和 chart 文件夹）",
+                "Select Malody V installation directory (requires replay and chart folders)",
+            ),
+        };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -132,13 +221,28 @@ impl AnalyzeApp {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let valid = validate_osu_dir(&path).is_ok();
+            let valid = match kind {
+                SourceKind::Osu => validate_osu_dir(&path).is_ok(),
+                SourceKind::Malody => validate_malody_dir(&path).is_ok(),
+            };
             let _ = this.update(cx, |this, cx| {
-                if valid {
-                    this.osu_dir = Some(path);
-                    this.osu_error = None;
-                } else {
-                    this.osu_error = Some(DirError::InvalidOsu(path));
+                match kind {
+                    SourceKind::Osu => {
+                        if valid {
+                            this.osu_source = Some(DataSource::Directory(path));
+                            this.osu_error = None;
+                        } else {
+                            this.osu_error = Some(SourceError::InvalidOsuDir(path));
+                        }
+                    }
+                    SourceKind::Malody => {
+                        if valid {
+                            this.malody_source = Some(DataSource::Directory(path));
+                            this.malody_error = None;
+                        } else {
+                            this.malody_error = Some(SourceError::InvalidMalodyDir(path));
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -146,14 +250,20 @@ impl AnalyzeApp {
         .detach();
     }
 
-    fn pick_malody_dir(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.lang.t(
-            "选择 Malody V 安装目录（需包含 replay 和 chart 文件夹）",
-            "Select Malody V installation directory (requires replay and chart folders)",
-        );
+    fn pick_json(&mut self, kind: SourceKind, _window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = match kind {
+            SourceKind::Osu => self.lang.t(
+                "选择导出的 osu! 6K 成绩 JSON 文件",
+                "Select exported osu! 6K scores JSON file",
+            ),
+            SourceKind::Malody => self.lang.t(
+                "选择导出的 Malody V 6K 成绩 JSON 文件",
+                "Select exported Malody V 6K scores JSON file",
+            ),
+        };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
+            files: true,
+            directories: false,
             multiple: false,
             prompt: Some(prompt.into()),
         });
@@ -164,13 +274,92 @@ impl AnalyzeApp {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let valid = validate_malody_dir(&path).is_ok();
+            let check = load_snapshot(&path, Some(kind.key()));
             let _ = this.update(cx, |this, cx| {
-                if valid {
-                    this.malody_dir = Some(path);
-                    this.malody_error = None;
-                } else {
-                    this.malody_error = Some(DirError::InvalidMalody(path));
+                match (kind, check) {
+                    (SourceKind::Osu, Ok(_)) => {
+                        this.osu_source = Some(DataSource::JsonFile(path));
+                        this.osu_error = None;
+                    }
+                    (SourceKind::Osu, Err(e)) => {
+                        this.osu_error = Some(SourceError::InvalidJson(format!("{e:#}")));
+                    }
+                    (SourceKind::Malody, Ok(_)) => {
+                        this.malody_source = Some(DataSource::JsonFile(path));
+                        this.malody_error = None;
+                    }
+                    (SourceKind::Malody, Err(e)) => {
+                        this.malody_error = Some(SourceError::InvalidJson(format!("{e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn export_json(&mut self, kind: SourceKind, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let source_dir = match kind {
+            SourceKind::Osu => self
+                .osu_source
+                .as_ref()
+                .and_then(DataSource::as_directory)
+                .map(PathBuf::from),
+            SourceKind::Malody => self
+                .malody_source
+                .as_ref()
+                .and_then(DataSource::as_directory)
+                .map(PathBuf::from),
+        };
+        let Some(dir) = source_dir else {
+            return;
+        };
+        let default_dir = std::env::current_dir().unwrap_or_else(|_| dir.clone());
+        let receiver = cx.prompt_for_new_path(&default_dir, Some(kind.default_json_name()));
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut out_path))) = receiver.await else {
+                return;
+            };
+            if out_path.extension().is_none() {
+                out_path.set_extension("json");
+            }
+            let bg = match this.update(cx, |this, cx| {
+                this.exporting = Some(kind);
+                this.error_message = None;
+                this.export_banner = Some(ExportBanner::Exporting(kind));
+                cx.notify();
+                let out_clone = out_path.clone();
+                let dir_clone = dir.clone();
+                cx.background_executor().spawn(async move {
+                    match kind {
+                        SourceKind::Osu => export_osu_snapshot(&dir_clone, &out_clone),
+                        SourceKind::Malody => export_malody_snapshot(&dir_clone, &out_clone),
+                    }
+                })
+            }) {
+                Ok(task) => task,
+                Err(_) => return,
+            };
+
+            let outcome = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.exporting = None;
+                match outcome {
+                    Ok(count) => {
+                        this.export_banner = Some(ExportBanner::Exported {
+                            kind,
+                            count,
+                            path: out_path,
+                        });
+                    }
+                    Err(e) => {
+                        this.export_banner = None;
+                        this.error_message = Some(AppError::ExportFailed(kind, format!("{e:#}")));
+                    }
                 }
                 cx.notify();
             });
@@ -179,24 +368,25 @@ impl AnalyzeApp {
     }
 
     fn run_analyze(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.analyzing {
+        if self.is_busy() {
             return;
         }
-        let osu = self.osu_dir.clone();
-        let malody = self.malody_dir.clone();
+        let osu = self.osu_source.clone();
+        let malody = self.malody_source.clone();
         if osu.is_none() && malody.is_none() {
-            self.error_message = Some(AppError::NoDirectorySelected);
+            self.error_message = Some(AppError::NoSourceSelected);
             cx.notify();
             return;
         }
 
         self.analyzing = true;
         self.error_message = None;
+        self.export_banner = None;
         cx.notify();
 
         let task = cx
             .background_executor()
-            .spawn(async move { analyze_directories(osu.as_deref(), malody.as_deref()) });
+            .spawn(async move { analyze_sources(osu.as_ref(), malody.as_ref()) });
 
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
@@ -227,6 +417,9 @@ impl AnalyzeApp {
                     .to_owned(),
             );
         }
+        if let Some(banner) = &self.export_banner {
+            return Some(banner.message(self.lang));
+        }
         let res = self.result.as_ref()?;
         Some(match self.lang {
             Lang::Zh => format!(
@@ -240,33 +433,53 @@ impl AnalyzeApp {
         })
     }
 
-    fn render_dir_row(
+    fn render_source_row(
         &self,
+        kind: SourceKind,
         title: &'static str,
-        path: Option<&PathBuf>,
-        error: Option<&DirError>,
-        pick_id: &'static str,
-        clear_id: &'static str,
-        on_pick: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
-        on_clear: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        source: Option<&DataSource>,
+        error: Option<&SourceError>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let lang = self.lang;
+        let busy = self.is_busy();
+        let is_exporting_this = self.exporting == Some(kind);
         let theme = cx.theme();
         let border = theme.tokens.border;
         let muted_bg = theme.tokens.muted;
+        let secondary_bg = theme.tokens.secondary;
         let fg = theme.tokens.foreground;
         let muted_fg = theme.tokens.muted_foreground;
+        let primary = theme.tokens.primary;
         let destructive = theme.danger;
 
-        let path_text = path.map(|p| p.display().to_string()).unwrap_or_else(|| {
-            lang.t(
-                "未检测到（可点击“选择目录”手动指定）",
-                "Not detected (click \"Browse\" to select)",
-            )
-            .to_owned()
-        });
-        let has_path = path.is_some();
+        let has_source = source.is_some();
+        let can_export = source.is_some_and(|s| s.as_directory().is_some()) && !busy;
+        let tag_label = source.map(|s| if s.is_json() { "JSON" } else { "DIR" });
+        let path_text = source
+            .map(|s| s.path().display().to_string())
+            .unwrap_or_else(|| {
+                lang.t(
+                    "未设置（可选择目录或导入 JSON）",
+                    "Not set (select folder or import JSON)",
+                )
+                .to_owned()
+            });
+
+        let (pick_dir_id, pick_json_id, export_id, clear_id) = match kind {
+            SourceKind::Osu => (
+                "pick-osu-dir",
+                "pick-osu-json",
+                "export-osu-json",
+                "clear-osu-src",
+            ),
+            SourceKind::Malody => (
+                "pick-malody-dir",
+                "pick-malody-json",
+                "export-malody-json",
+                "clear-malody-src",
+            ),
+        };
 
         div()
             .flex()
@@ -280,7 +493,7 @@ impl AnalyzeApp {
                     .gap_2()
                     .child(
                         div()
-                            .w(px(156.))
+                            .w(px(138.))
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_sm()
@@ -292,41 +505,116 @@ impl AnalyzeApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
                             .px_3()
                             .py_1p5()
                             .rounded_md()
                             .border_1()
-                            .border_color(if error.is_some() { destructive } else { *border })
+                            .border_color(if error.is_some() {
+                                destructive
+                            } else {
+                                *border
+                            })
                             .bg(muted_bg)
-                            .text_sm()
-                            .text_color(if has_path { fg } else { muted_fg })
                             .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(path_text),
+                            .when_some(tag_label, |this, tag| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(secondary_bg)
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(if tag == "JSON" { primary } else { fg })
+                                        .child(tag),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(if has_source { fg } else { muted_fg })
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(path_text),
+                            ),
                     )
                     .child(
-                        Button::new(pick_id)
-                            .outline()
-                            .small()
-                            .label(lang.t("选择目录", "Browse"))
-                            .disabled(self.analyzing)
-                            .on_click(cx.listener(on_pick)),
-                    )
-                    .when(has_path, |this| {
-                        this.child(
-                            Button::new(clear_id)
-                                .ghost()
-                                .small()
-                                .label(lang.t("清除", "Clear"))
-                                .disabled(self.analyzing)
-                                .on_click(cx.listener(on_clear)),
-                        )
-                    }),
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new(pick_dir_id)
+                                    .outline()
+                                    .small()
+                                    .label(lang.t("选择目录", "Folder"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pick_dir(kind, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(pick_json_id)
+                                    .outline()
+                                    .small()
+                                    .label(lang.t("导入 JSON", "Load JSON"))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pick_json(kind, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(export_id)
+                                    .outline()
+                                    .small()
+                                    .label(if is_exporting_this {
+                                        lang.t("导出中...", "Exporting...")
+                                    } else {
+                                        lang.t("导出 JSON", "Export JSON")
+                                    })
+                                    .loading(is_exporting_this)
+                                    .disabled(!can_export)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.export_json(kind, window, cx);
+                                    })),
+                            )
+                            .when(has_source, |this| {
+                                this.child(
+                                    Button::new(clear_id)
+                                        .ghost()
+                                        .small()
+                                        .label(lang.t("清除", "Clear"))
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match kind {
+                                                SourceKind::Osu => {
+                                                    this.osu_source = None;
+                                                    this.osu_error = None;
+                                                }
+                                                SourceKind::Malody => {
+                                                    this.malody_source = None;
+                                                    this.malody_error = None;
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
             )
             .when_some(error.map(|e| e.message(lang)), |this, err| {
                 this.child(
                     div()
-                        .pl(px(164.))
+                        .pl(px(146.))
                         .text_xs()
                         .text_color(destructive)
                         .child(err),
@@ -350,17 +638,22 @@ impl AnalyzeApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .px_4()
+                .px_6()
                 .rounded_lg()
                 .border_1()
                 .border_color(border)
-                .text_sm()
-                .text_center()
-                .text_color(muted_fg)
-                .child(lang.t(
-                    "点击 Analyze 按钮开始按筛选规则（osu!：rating_acc ≥ 96% 且 LN ≤ 25%；Malody V：无 LN 化且 rating_acc ≥ 96%）统计 6K 成绩",
-                    "Click Analyze to compute filtered 6K stats (osu!: rating_acc ≥ 96% & LN ≤ 25%; Malody V: no-LN & rating_acc ≥ 96%)",
-                ))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .text_center()
+                        .text_color(muted_fg)
+                        .child(lang.t(
+                            "点击 Analyze 开始统计 6K 成绩（支持实际目录、导出 JSON 或单数据源）",
+                            "Click Analyze to compute filtered 6K stats (supports folders, exported JSON, or a single source)",
+                        )),
+                )
                 .into_any_element();
         };
 
@@ -500,7 +793,7 @@ impl Render for AnalyzeApp {
             .map_or(0, |r| r.highest_level_plus_2_5_ge_10);
 
         let can_analyze =
-            !self.analyzing && (self.osu_dir.is_some() || self.malody_dir.is_some());
+            !self.is_busy() && (self.osu_source.is_some() || self.malody_source.is_some());
 
         div()
             .flex()
@@ -549,12 +842,12 @@ impl Render for AnalyzeApp {
                             .text_xs()
                             .text_color(muted_fg)
                             .child(lang.t(
-                                "合并 osu! stable 与 Malody V 的 6K 成绩（按 hash + 谱面后缀取最佳；osu! 筛选 rating_acc ≥ 96% 且 LN ≤ 25%，Malody V 无 LN 化后筛选 rating_acc ≥ 96%）",
-                                "Merges 6K scores from osu! stable and Malody V by (hash, chart ext); osu! filters rating_acc ≥ 96% & LN ≤ 25%, Malody V evaluates without LNs and filters rating_acc ≥ 96%",
+                                "合并 osu! stable 与 Malody V 的 6K 成绩（支持实际目录或导出 JSON，单数据源也可统计；osu! 筛选 rating_acc ≥ 96% 且 LN ≤ 25%，Malody V 无 LN 化后筛选 rating_acc ≥ 96%）",
+                                "Merges 6K scores from osu! stable and Malody V using folders or exported JSON snapshots (single source supported); osu! filters rating_acc ≥ 96% & LN ≤ 25%, Malody V evaluates without LNs and filters rating_acc ≥ 96%",
                             )),
                     ),
             )
-            // Directory configuration card
+            // Source configuration card
             .child(
                 div()
                     .flex()
@@ -564,32 +857,18 @@ impl Render for AnalyzeApp {
                     .rounded_lg()
                     .border_1()
                     .border_color(border)
-                    .child(self.render_dir_row(
-                        lang.t("osu! 目录", "osu! Directory"),
-                        self.osu_dir.as_ref(),
+                    .child(self.render_source_row(
+                        SourceKind::Osu,
+                        lang.t("osu! 数据源", "osu! Source"),
+                        self.osu_source.as_ref(),
                         self.osu_error.as_ref(),
-                        "pick-osu-dir",
-                        "clear-osu-dir",
-                        |this, _, window, cx| this.pick_osu_dir(window, cx),
-                        |this, _, _, cx| {
-                            this.osu_dir = None;
-                            this.osu_error = None;
-                            cx.notify();
-                        },
                         cx,
                     ))
-                    .child(self.render_dir_row(
-                        lang.t("Malody V 目录", "Malody V Directory"),
-                        self.malody_dir.as_ref(),
+                    .child(self.render_source_row(
+                        SourceKind::Malody,
+                        lang.t("Malody V 数据源", "Malody V Source"),
+                        self.malody_source.as_ref(),
                         self.malody_error.as_ref(),
-                        "pick-malody-dir",
-                        "clear-malody-dir",
-                        |this, _, window, cx| this.pick_malody_dir(window, cx),
-                        |this, _, _, cx| {
-                            this.malody_dir = None;
-                            this.malody_error = None;
-                            cx.notify();
-                        },
                         cx,
                     )),
             )
@@ -683,7 +962,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            let bounds = Bounds::centered(None, size(px(960.), px(700.)), cx);
+            let bounds = Bounds::centered(None, size(px(1040.), px(720.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {

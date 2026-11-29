@@ -4185,6 +4185,7 @@ dependencies = [
  "mania-converter",
  "osu-db",
  "rayon",
+ "serde",
  "serde_json",
  "walkdir",
  "winreg 0.55.0",
