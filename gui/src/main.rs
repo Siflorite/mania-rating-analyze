@@ -255,7 +255,7 @@ impl AnalyzeApp {
                 .border_color(border)
                 .text_sm()
                 .text_color(muted_fg)
-                .child("点击 Analyze 按钮开始按筛选规则（rating_acc ≥ 96% 且 LN ≤ 25%）统计 6K 成绩")
+                .child("点击 Analyze 按钮开始按筛选规则（osu!：rating_acc ≥ 96% 且 LN ≤ 25%；Malody V：无 LN 化且 rating_acc ≥ 96%）统计 6K 成绩")
                 .into_any_element();
         };
 
@@ -396,7 +396,7 @@ impl Render for AnalyzeApp {
                         div()
                             .text_xs()
                             .text_color(muted_fg)
-                            .child("合并 osu! stable 与 Malody V 的 6K 成绩（按 hash + 谱面后缀取最佳，筛选 rating_acc ≥ 96% 且 LN ≤ 25%）"),
+                            .child("合并 osu! stable 与 Malody V 的 6K 成绩（按 hash + 谱面后缀取最佳；osu! 筛选 rating_acc ≥ 96% 且 LN ≤ 25%，Malody V 无 LN 化后筛选 rating_acc ≥ 96%）"),
                     ),
             )
             // Directory configuration card

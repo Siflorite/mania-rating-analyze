@@ -93,7 +93,14 @@ fn text(w: &mut impl Write, s: &str) -> io::Result<()> {
 pub fn filtered_best(plays: &[Play]) -> Vec<&Play> {
     map_bests(plays.iter().filter(|p| {
         let total = u64::from(p.notes) + u64::from(p.lns);
-        p.rating_acc >= 96.0 && total > 0 && 4 * u64::from(p.lns) <= total
+        if total == 0 || p.rating_acc < 96.0 {
+            return false;
+        }
+        if p.source == "malody" {
+            true
+        } else {
+            4 * u64::from(p.lns) <= total
+        }
     }))
 }
 
@@ -297,6 +304,37 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].source.as_str(), rows[0].chart_ext.as_str(), rows[0].rating), ("malody", ".osu", 13.5));
         assert_eq!((rows[1].source.as_str(), rows[1].chart_ext.as_str(), rows[1].rating), ("malody", ".mc", 11.0));
+    }
+
+    #[test]
+    fn malody_ignores_ln_ratio_filter_while_osu_keeps_it() {
+        let osu_ln_heavy = Play {
+            source: "osu".into(),
+            notes: 1,
+            lns: 3,
+            rating_acc: 98.0,
+            ..play("osu_ln", "p1", 12.0, 10.0)
+        };
+        let malody_ln_heavy_pass = Play {
+            source: "malody".into(),
+            chart_ext: ".mc".into(),
+            notes: 1,
+            lns: 3,
+            rating_acc: 96.0,
+            ..play("malody_ln", "p2", 12.5, 10.0)
+        };
+        let malody_low_acc = Play {
+            source: "malody".into(),
+            chart_ext: ".mc".into(),
+            notes: 10,
+            lns: 0,
+            rating_acc: 95.9,
+            ..play("malody_low", "p3", 11.0, 10.0)
+        };
+        let plays = [osu_ln_heavy, malody_ln_heavy_pass, malody_low_acc];
+        let rows = filtered_best(&plays);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].hash, "malody_ln");
     }
 
     #[test]

@@ -75,6 +75,24 @@ pub struct Chart {
     pub notes: Vec<Note>,
 }
 
+impl Chart {
+    /// Convert every hold note into a regular tap note at the same start time.
+    pub fn without_lns(&self) -> Self {
+        Self {
+            columns: self.columns,
+            notes: self
+                .notes
+                .iter()
+                .map(|n| Note {
+                    start_ms: n.start_ms,
+                    column: n.column,
+                    end_ms: None,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CountedReplay {
     pub replay: Replay,
@@ -1185,6 +1203,25 @@ impl ReplayCounter {
         chart_path: Option<&Path>,
         od: Option<f64>,
     ) -> Result<CountedReplay> {
+        self.count_with_options(replay_path, chart_path, od, false)
+    }
+
+    pub fn count_without_lns(
+        &mut self,
+        replay_path: &Path,
+        chart_path: Option<&Path>,
+        od: Option<f64>,
+    ) -> Result<CountedReplay> {
+        self.count_with_options(replay_path, chart_path, od, true)
+    }
+
+    fn count_with_options(
+        &mut self,
+        replay_path: &Path,
+        chart_path: Option<&Path>,
+        od: Option<f64>,
+        strip_lns: bool,
+    ) -> Result<CountedReplay> {
         let od = match od {
             Some(v) => Some(normalize_od(v)?),
             None => None,
@@ -1204,9 +1241,14 @@ impl ReplayCounter {
             let parsed = read_chart(&path, &data)?;
             self.charts.insert(key.clone(), parsed);
         }
-        let base_chart = self.charts.get(&key).unwrap().clone();
+        let base_chart = self.charts.get(&key).unwrap();
+        let effective_chart = if strip_lns {
+            base_chart.without_lns()
+        } else {
+            base_chart.clone()
+        };
         let actual_od = resolve_od(&path, &replay, self.fallback_od, od)?;
-        let transformed = transform_chart(&base_chart, replay.mod_mask)?;
+        let transformed = transform_chart(&effective_chart, replay.mod_mask)?;
         let counts = count_frames(&transformed, &replay.frames, actual_od)?;
         let chart_ext = path
             .extension()
@@ -1217,7 +1259,7 @@ impl ReplayCounter {
             replay,
             chart_path: path,
             chart_ext,
-            chart: base_chart,
+            chart: effective_chart,
             od: actual_od,
             counts,
         })
@@ -1363,6 +1405,69 @@ mod tests {
         assert_eq!(
             simulate(&multi, &[(1000, Some((true, 0)))], 1950, 8.0),
             [1, 0, 0, 0, 0, 1]
+        );
+    }
+
+    #[test]
+    fn without_lns_judges_holds_as_regular_taps() {
+        let chart = Chart {
+            columns: 4,
+            notes: vec![Note {
+                start_ms: 1000,
+                column: 0,
+                end_ms: Some(2000),
+            }],
+        }
+        .without_lns();
+        assert!(!chart.notes[0].is_hold());
+        // Pressing at 1000 and releasing at 1200 would miss a hold tail, but as a tap it is PF.
+        let frames_early_release = vec![
+            Frame {
+                time_ms: 1000,
+                inputs: vec![InputEvent {
+                    time_ms: 1000,
+                    column: 0,
+                    pressed: true,
+                    sequence: 0,
+                }],
+            },
+            Frame {
+                time_ms: 1200,
+                inputs: vec![InputEvent {
+                    time_ms: 1200,
+                    column: 0,
+                    pressed: false,
+                    sequence: 1,
+                }],
+            },
+            Frame {
+                time_ms: 3000,
+                inputs: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            count_frames(&chart, &frames_early_release, 8.0).unwrap(),
+            [1, 0, 0, 0, 0, 0]
+        );
+        // Offset 19ms at OD8 would be PF for a hold head (16*1.2=19), but GR for a regular tap (PF<=16).
+        let frames_19ms = vec![
+            Frame {
+                time_ms: 981,
+                inputs: vec![InputEvent {
+                    time_ms: 981,
+                    column: 0,
+                    pressed: true,
+                    sequence: 0,
+                }],
+            },
+            Frame {
+                time_ms: 3000,
+                inputs: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            count_frames(&chart, &frames_19ms, 8.0).unwrap(),
+            [0, 1, 0, 0, 0, 0]
         );
     }
 

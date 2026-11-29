@@ -305,6 +305,12 @@ fn fallback_mc_to_osu_data(
     })
 }
 
+fn strip_osu_lns(data: &mut OsuDataLegacy) {
+    for note in &mut data.notes {
+        note.end_time = None;
+    }
+}
+
 fn load_malody_osu_data(
     chart_path: &Path,
     chart_ext: &str,
@@ -312,35 +318,39 @@ fn load_malody_osu_data(
     od: f64,
 ) -> Result<OsuDataLegacy> {
     let path_str = chart_path.to_str().context("non-UTF-8 map path")?;
-    if chart_ext == ".osu" {
+    let mut data = if chart_ext == ".osu" {
         let mut data = OsuDataV128::from_file(path_str)?.to_legacy();
         data.misc.od = od;
-        return Ok(data);
-    }
-    // Load .mc directly into memory via mania-converter's McData::from_file + to_osu_data.
-    let converted = std::panic::catch_unwind(|| -> Result<OsuDataLegacy> {
-        let mut data = McData::from_file(path_str)?.to_osu_data()?;
-        data.misc.od = od;
-        Ok(data)
-    });
-    match converted {
-        Ok(Ok(data)) if data.misc.circle_size == 6 && !data.notes.is_empty() => Ok(data),
-        Ok(Err(e)) => {
-            eprintln!(
-                "McData::from_file/to_osu_data fallback for {}: {e:#}",
-                chart_path.display()
-            );
-            fallback_mc_to_osu_data(chart_path, chart, od)
+        data
+    } else {
+        // Load .mc directly into memory via mania-converter's McData::from_file + to_osu_data.
+        let converted = std::panic::catch_unwind(|| -> Result<OsuDataLegacy> {
+            let mut data = McData::from_file(path_str)?.to_osu_data()?;
+            data.misc.od = od;
+            Ok(data)
+        });
+        match converted {
+            Ok(Ok(data)) if data.misc.circle_size == 6 && !data.notes.is_empty() => data,
+            Ok(Err(e)) => {
+                eprintln!(
+                    "McData::from_file/to_osu_data fallback for {}: {e:#}",
+                    chart_path.display()
+                );
+                fallback_mc_to_osu_data(chart_path, chart, od)?
+            }
+            Ok(Ok(_)) => fallback_mc_to_osu_data(chart_path, chart, od)?,
+            Err(_) => {
+                eprintln!(
+                    "McData::from_file/to_osu_data panicked for {}; using fallback",
+                    chart_path.display()
+                );
+                fallback_mc_to_osu_data(chart_path, chart, od)?
+            }
         }
-        Ok(Ok(_)) => fallback_mc_to_osu_data(chart_path, chart, od),
-        Err(_) => {
-            eprintln!(
-                "McData::from_file/to_osu_data panicked for {}; using fallback",
-                chart_path.display()
-            );
-            fallback_mc_to_osu_data(chart_path, chart, od)
-        }
-    }
+    };
+    // Malody charts are evaluated in no-LN mode: convert all LNs into regular notes at start time.
+    strip_osu_lns(&mut data);
+    Ok(data)
 }
 
 fn format_malody_time(replay_path: &Path, timestamp: Option<i64>) -> String {
@@ -480,7 +490,7 @@ pub fn extract_malody(malody_dir: &Path) -> Result<Vec<Play>> {
     let mut grouped: BTreeMap<(PathBuf, String, String), Vec<(PathBuf, CountedReplay)>> =
         BTreeMap::new();
     for replay_path in replay_files {
-        match counter.count(&replay_path, None, None) {
+        match counter.count_without_lns(&replay_path, None, None) {
             Ok(counted) => {
                 if counted.chart.columns != 6 {
                     continue;
