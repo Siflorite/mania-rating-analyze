@@ -1,4 +1,4 @@
-use crate::{DELTA_BINS, LevelDeltaRow, PLUS_2_5_BIN_START, Play};
+use crate::{DELTA_BINS, LevelDeltaRow, Play, TOP10_COUNT};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
@@ -123,12 +123,18 @@ pub fn filtered_level_delta_rows(plays: &[Play]) -> Vec<LevelDeltaRow> {
                     bins[index as usize] += 1;
                 }
             }
-            let plus_2_5_count: usize = bins[PLUS_2_5_BIN_START..].iter().sum();
+            let mut positive: Vec<f64> = values.iter().copied().filter(|&d| d > 0.0).collect();
+            let top10_mean_delta = if positive.len() >= TOP10_COUNT {
+                positive.sort_by(|a, b| b.total_cmp(a));
+                Some(positive[..TOP10_COUNT].iter().sum::<f64>() / TOP10_COUNT as f64)
+            } else {
+                None
+            };
             LevelDeltaRow {
                 level_floor,
                 total_count: values.len(),
                 delta_counts: bins,
-                plus_2_5_count,
+                top10_mean_delta,
             }
         })
         .collect()

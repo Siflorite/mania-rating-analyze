@@ -15,7 +15,8 @@ pub const DELTA_BINS: usize = 10;
 pub const DELTA_BIN_LABELS: [&str; DELTA_BINS] =
     ["0", "0.5", "1", "1.5", "2", "2.5", "3", "3.5", "4", "4.5"];
 pub const PLUS_2_5_BIN_START: usize = 5;
-pub const PLUS_2_5_THRESHOLD: usize = 10;
+pub const TOP10_COUNT: usize = 10;
+pub const TOP10_MEAN_THRESHOLD: f64 = 2.5;
 pub const SNAPSHOT_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -73,12 +74,14 @@ impl DataSource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LevelDeltaRow {
     pub level_floor: i64,
     pub total_count: usize,
     pub delta_counts: [usize; DELTA_BINS],
-    pub plus_2_5_count: usize,
+    /// Mean of the highest 10 positive (`delta > 0`) deltas in this level floor,
+    /// or `None` when fewer than 10 scores have `delta > 0`.
+    pub top10_mean_delta: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,7 +90,7 @@ pub struct AnalyzeResult {
     pub malody_play_count: usize,
     pub merged_filtered_maps: usize,
     pub rows: Vec<LevelDeltaRow>,
-    pub highest_level_plus_2_5_ge_10: i64,
+    pub highest_level_top10_ge_2_5: i64,
 }
 
 /// Validate an osu! stable directory using the same criteria as mania-rating-gui:
@@ -331,15 +334,15 @@ pub fn detect_malody_dir() -> Option<PathBuf> {
 pub fn summarize_filtered_deltas(plays: &[Play]) -> (usize, Vec<LevelDeltaRow>, i64) {
     let rows = report::filtered_level_delta_rows(plays);
     let merged_filtered_maps: usize = rows.iter().map(|r| r.total_count).sum();
-    let highest = highest_level_plus_2_5_ge_10(&rows);
+    let highest = highest_level_top10_ge_2_5(&rows);
     (merged_filtered_maps, rows, highest)
 }
 
-/// Return the highest `level_floor` whose `delta >= 2.5` count is at least 10,
-/// or `0` if no level satisfies the condition.
-pub fn highest_level_plus_2_5_ge_10(rows: &[LevelDeltaRow]) -> i64 {
+/// Return the highest `level_floor` whose Top10 mean (among scores with `delta > 0`,
+/// requiring at least 10 such scores) is at least `+2.5`, or `0` if none qualify.
+pub fn highest_level_top10_ge_2_5(rows: &[LevelDeltaRow]) -> i64 {
     rows.iter()
-        .filter(|r| r.plus_2_5_count >= PLUS_2_5_THRESHOLD)
+        .filter(|r| r.top10_mean_delta.is_some_and(|m| m >= TOP10_MEAN_THRESHOLD))
         .map(|r| r.level_floor)
         .max()
         .unwrap_or(0)
@@ -398,14 +401,14 @@ pub fn analyze_sources(
         plays.extend(malody_plays);
     }
 
-    let (merged_filtered_maps, rows, highest_level_plus_2_5_ge_10) =
+    let (merged_filtered_maps, rows, highest_level_top10_ge_2_5) =
         summarize_filtered_deltas(&plays);
     Ok(AnalyzeResult {
         osu_play_count,
         malody_play_count,
         merged_filtered_maps,
         rows,
-        highest_level_plus_2_5_ge_10,
+        highest_level_top10_ge_2_5,
     })
 }
 
@@ -424,47 +427,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn highest_level_threshold_returns_zero_when_none_qualify() {
+    fn highest_level_top10_returns_zero_when_none_qualify() {
         let rows = vec![
             LevelDeltaRow {
                 level_floor: 11,
                 total_count: 9,
-                delta_counts: [0, 0, 0, 0, 0, 5, 4, 0, 0, 0],
-                plus_2_5_count: 9,
+                delta_counts: [0; DELTA_BINS],
+                top10_mean_delta: None,
             },
             LevelDeltaRow {
                 level_floor: 12,
                 total_count: 20,
-                delta_counts: [5, 5, 5, 5, 0, 0, 0, 0, 0, 0],
-                plus_2_5_count: 0,
+                delta_counts: [0; DELTA_BINS],
+                top10_mean_delta: Some(2.499),
             },
         ];
-        assert_eq!(highest_level_plus_2_5_ge_10(&rows), 0);
+        assert_eq!(highest_level_top10_ge_2_5(&rows), 0);
     }
 
     #[test]
-    fn highest_level_threshold_picks_max_qualifying_level() {
+    fn highest_level_top10_picks_max_qualifying_level() {
         let rows = vec![
             LevelDeltaRow {
                 level_floor: 10,
                 total_count: 12,
-                delta_counts: [0, 0, 0, 0, 0, 6, 4, 2, 0, 0],
-                plus_2_5_count: 12,
+                delta_counts: [0; DELTA_BINS],
+                top10_mean_delta: Some(3.1),
             },
             LevelDeltaRow {
                 level_floor: 13,
                 total_count: 15,
-                delta_counts: [2, 3, 0, 0, 0, 7, 2, 1, 0, 0],
-                plus_2_5_count: 10,
+                delta_counts: [0; DELTA_BINS],
+                top10_mean_delta: Some(2.5),
             },
             LevelDeltaRow {
                 level_floor: 14,
                 total_count: 15,
-                delta_counts: [3, 3, 0, 0, 0, 9, 0, 0, 0, 0],
-                plus_2_5_count: 9,
+                delta_counts: [0; DELTA_BINS],
+                top10_mean_delta: Some(2.4),
+            },
+            LevelDeltaRow {
+                level_floor: 15,
+                total_count: 8,
+                delta_counts: [0; DELTA_BINS],
+                top10_mean_delta: None,
             },
         ];
-        assert_eq!(highest_level_plus_2_5_ge_10(&rows), 13);
+        assert_eq!(highest_level_top10_ge_2_5(&rows), 13);
+    }
+
+    #[test]
+    fn top10_mean_uses_strictly_positive_deltas_and_top_10_only() {
+        // 9 positive scores + 5 zero-delta scores => fewer than 10 with delta > 0 => None
+        let mut plays = Vec::new();
+        for i in 0..9 {
+            plays.push(Play {
+                hash: format!("pos_{i}"),
+                chart_ext: ".osu".into(),
+                source: "osu".into(),
+                notes: 100,
+                lns: 0,
+                rating_acc: 99.0,
+                level: 11.0,
+                rating: 14.0, // delta = +3.0
+                ..Play::default()
+            });
+        }
+        for i in 0..5 {
+            plays.push(Play {
+                hash: format!("zero_{i}"),
+                chart_ext: ".osu".into(),
+                source: "osu".into(),
+                notes: 100,
+                lns: 0,
+                rating_acc: 96.0,
+                level: 11.0,
+                rating: 11.0, // delta = 0.0 (not > 0)
+                ..Play::default()
+            });
+        }
+        let (_, rows, highest) = summarize_filtered_deltas(&plays);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].top10_mean_delta, None);
+        assert_eq!(highest, 0);
+
+        // Add 2 more positive scores (+1.0 and +2.0); top 10 are 9x 3.0 + 1x 2.0 = 29.0 / 10 = 2.9
+        for (idx, delta) in [(0, 1.0), (1, 2.0)] {
+            plays.push(Play {
+                hash: format!("extra_{idx}"),
+                chart_ext: ".osu".into(),
+                source: "osu".into(),
+                notes: 100,
+                lns: 0,
+                rating_acc: 98.0,
+                level: 11.0,
+                rating: 11.0 + delta,
+                ..Play::default()
+            });
+        }
+        let (_, rows, highest) = summarize_filtered_deltas(&plays);
+        assert!((rows[0].top10_mean_delta.unwrap() - 2.9).abs() < 1e-12);
+        assert_eq!(highest, 11);
     }
 
     #[test]
@@ -550,7 +613,7 @@ mod tests {
             summarize_filtered_deltas(&[osu_play, malody_play]);
         assert_eq!(combined.merged_filtered_maps, direct_maps);
         assert_eq!(combined.rows, direct_rows);
-        assert_eq!(combined.highest_level_plus_2_5_ge_10, direct_highest);
+        assert_eq!(combined.highest_level_top10_ge_2_5, direct_highest);
 
         let _ = fs::remove_dir_all(&tmp);
     }

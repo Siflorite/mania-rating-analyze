@@ -12,7 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mania_rating_analyze::{
-    AnalyzeResult, DELTA_BIN_LABELS, DataSource, PLUS_2_5_BIN_START, PLUS_2_5_THRESHOLD,
+    AnalyzeResult, DELTA_BIN_LABELS, DataSource, PLUS_2_5_BIN_START, TOP10_MEAN_THRESHOLD,
     analyze_sources, detect_malody_dir, detect_osu_dir, export_malody_snapshot,
     export_osu_snapshot, load_snapshot, validate_malody_dir, validate_osu_dir,
 };
@@ -685,7 +685,7 @@ impl AnalyzeApp {
         );
         for (i, label) in DELTA_BIN_LABELS.iter().enumerate() {
             let mut head = TableHead::new()
-                .min_w(px(58.))
+                .min_w(px(54.))
                 .flex_1()
                 .text_center()
                 .font_semibold()
@@ -695,10 +695,21 @@ impl AnalyzeApp {
             }
             header_row = header_row.child(head);
         }
+        header_row = header_row.child(
+            TableHead::new()
+                .w(px(108.))
+                .min_w(px(108.))
+                .text_center()
+                .font_semibold()
+                .text_color(primary)
+                .child("Top10 mean"),
+        );
 
         let mut body = TableBody::new();
         for row in &result.rows {
-            let qualifies = row.plus_2_5_count >= PLUS_2_5_THRESHOLD;
+            let qualifies = row
+                .top10_mean_delta
+                .is_some_and(|m| m >= TOP10_MEAN_THRESHOLD);
             let mut tr = TableRow::new();
             if qualifies {
                 tr = tr.bg(secondary_bg);
@@ -721,7 +732,7 @@ impl AnalyzeApp {
                     fg
                 };
                 let mut cell = TableCell::new()
-                    .min_w(px(58.))
+                    .min_w(px(54.))
                     .flex_1()
                     .text_center()
                     .text_color(color)
@@ -731,6 +742,22 @@ impl AnalyzeApp {
                 }
                 tr = tr.child(cell);
             }
+            let top10_cell = match row.top10_mean_delta {
+                Some(mean) => TableCell::new()
+                    .w(px(108.))
+                    .min_w(px(108.))
+                    .text_center()
+                    .font_semibold()
+                    .text_color(if qualifies { primary } else { fg })
+                    .child(format!("{mean:+.3}")),
+                None => TableCell::new()
+                    .w(px(108.))
+                    .min_w(px(108.))
+                    .text_center()
+                    .text_color(muted_fg)
+                    .child("N/A"),
+            };
+            tr = tr.child(top10_cell);
             body = body.child(tr);
         }
 
@@ -790,7 +817,7 @@ impl Render for AnalyzeApp {
         let highest_level = self
             .result
             .as_ref()
-            .map_or(0, |r| r.highest_level_plus_2_5_ge_10);
+            .map_or(0, |r| r.highest_level_top10_ge_2_5);
 
         let can_analyze =
             !self.is_busy() && (self.osu_source.is_some() || self.malody_source.is_some());
@@ -941,12 +968,12 @@ impl Render for AnalyzeApp {
                     .child(
                         Label::new(match lang {
                             Lang::Zh => format!(
-                                "+2.5 数量 ≥ {} 的最高等级：{}",
-                                PLUS_2_5_THRESHOLD, highest_level
+                                "Top10 mean ≥ +{:.1} 的最高等级：{}",
+                                TOP10_MEAN_THRESHOLD, highest_level
                             ),
                             Lang::En => format!(
-                                "Highest level with +2.5 count ≥ {}: {}",
-                                PLUS_2_5_THRESHOLD, highest_level
+                                "Highest level with Top10 mean ≥ +{:.1}: {}",
+                                TOP10_MEAN_THRESHOLD, highest_level
                             ),
                         })
                         .text_base()
